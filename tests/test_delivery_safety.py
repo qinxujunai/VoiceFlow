@@ -124,3 +124,118 @@ def test_same_window_editor_changes_do_not_receive_stale_dictation(changed):
                           document_length=10)
     assert not replace(stop, **changed).same_input_context(stop)
     assert replace(stop).same_input_context(stop)
+
+
+def _slow_reading_coordinator(tmp_path, foreground, recent=()):
+    from delivery import DeliveryCoordinator, TargetSnapshot, VerifiedClipboard
+
+    state = {"text": "", "pastes": 0}
+
+    def copy(text):
+        state["text"] = text
+
+    def dispatch():
+        state["pastes"] += 1
+        return True
+
+    unread = TargetSnapshot(None, None, "", False, False, False)  # UIA missed its deadline
+    coordinator = DeliveryCoordinator(
+        clipboard=VerifiedClipboard(copy=copy, paste=lambda: state["text"],
+                                    retry_delays=(0.0,)),
+        inspect_target=lambda: unread, dispatch_paste=dispatch,
+        ledger_dir=tmp_path / "pending",
+        inspect_foreground=foreground,
+        recent_targets=lambda: recent,
+    )
+    return coordinator, state
+
+
+def test_slow_focus_reading_in_same_window_still_pastes(tmp_path):
+    """Long browser page + busy CPU: a missed UIA deadline is not a focus change."""
+    from delivery import TargetSnapshot
+
+    window = TargetSnapshot(101, 202, "", False, True, True, provider="win32",
+                            focus_window_handle=303)
+    coordinator, state = _slow_reading_coordinator(tmp_path, lambda: window)
+    result = coordinator.deliver("长页面也要上屏", start_target=None, stop_target=window,
+                                 session_id="slow-reading")
+    assert state["pastes"] == 1
+    assert result.paste_dispatched
+
+
+def test_slow_focus_reading_after_window_switch_never_pastes(tmp_path):
+    from delivery import TargetSnapshot
+
+    stop = TargetSnapshot(101, 202, "", False, True, True, provider="win32",
+                          focus_window_handle=303)
+    moved = TargetSnapshot(404, 505, "", False, True, True, provider="win32",
+                           focus_window_handle=606)
+    coordinator, state = _slow_reading_coordinator(tmp_path, lambda: moved)
+    result = coordinator.deliver("别贴错窗口", start_target=None, stop_target=stop,
+                                 session_id="slow-reading-moved")
+    assert state["pastes"] == 0
+    assert result.reason == "target_changed"
+
+
+def test_slow_focus_reading_keeps_fail_closed_without_window_snapshot(tmp_path):
+    from delivery import TargetSnapshot
+
+    stop = TargetSnapshot(101, 202, "", False, True, True, provider="win32")
+    coordinator, state = _slow_reading_coordinator(tmp_path, None)
+    result = coordinator.deliver("没有窗口快照", start_target=None, stop_target=stop,
+                                 session_id="slow-reading-none")
+    assert state["pastes"] == 0
+    assert result.reason == "target_changed"
+
+
+@pytest.mark.parametrize("uia_reading", [
+    {"rejection_reason": "password"},
+    {"rejection_reason": "own_process"},
+    {"ime_composing": True},
+])
+def test_slow_focus_reading_keeps_refusals_only_uia_can_see(tmp_path, uia_reading):
+    """A password box on a heavy page stays refused even when UIA times out at delivery."""
+    from dataclasses import replace
+    from delivery import TargetSnapshot
+
+    window = TargetSnapshot(101, 202, "", False, True, True, provider="win32",
+                            focus_window_handle=303)
+    recorded = replace(TargetSnapshot(101, 202, "uia:EditControl:runtime:1", False, True, True,
+                                      provider="uia", focus_window_handle=303), **uia_reading)
+    coordinator, state = _slow_reading_coordinator(tmp_path, lambda: window, recent=(recorded,))
+    result = coordinator.deliver("不要进密码框", start_target=None, stop_target=window,
+                                 session_id="slow-reading-refusal")
+    assert state["pastes"] == 0
+    assert not result.paste_dispatched
+
+
+def test_slow_focus_reading_ignores_refusal_from_another_window(tmp_path):
+    from delivery import TargetSnapshot
+
+    window = TargetSnapshot(101, 202, "", False, True, True, provider="win32",
+                            focus_window_handle=303)
+    elsewhere = TargetSnapshot(909, 808, "uia:EditControl:runtime:2", False, True, True,
+                               provider="uia", rejection_reason="password")
+    coordinator, state = _slow_reading_coordinator(tmp_path, lambda: window, recent=(elsewhere,))
+    coordinator.deliver("别的窗口的密码框不相干", start_target=None, stop_target=window,
+                        session_id="slow-reading-other")
+    assert state["pastes"] == 1
+
+
+def test_slow_focus_reading_goes_through_checked_dispatch(tmp_path):
+    from delivery import PasteDispatchResult, TargetSnapshot
+
+    window = TargetSnapshot(101, 202, "", False, True, True, provider="win32",
+                            focus_window_handle=303)
+    coordinator, state = _slow_reading_coordinator(tmp_path, lambda: window)
+    seen = []
+
+    def checked(target, text):
+        seen.append(target)
+        return PasteDispatchResult(True, "paste_dispatched")
+
+    coordinator.dispatch_checked_paste = checked
+    result = coordinator.deliver("走带守卫的粘贴", start_target=None, stop_target=window,
+                                 session_id="slow-reading-checked")
+    assert result.paste_dispatched
+    assert seen and seen[0].same_input_context(window)

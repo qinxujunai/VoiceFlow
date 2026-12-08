@@ -34,6 +34,7 @@ _SYSTEM_SURFACE_CLASSES = {
 _BLOCKED_TARGET_REASONS = {
     "password", "secure_desktop", "own_process", "disabled", "read_only", "ime_composition",
 }
+_FALLBACK_CARRIED_REASONS = {"password", "own_process", "ime_composition"}
 
 
 class EditableEvidence(str, Enum):
@@ -442,13 +443,65 @@ class DeliveryCoordinator:
         ledger_dir: str | Path,
         dispatch_checked_paste: Callable[[TargetSnapshot, str], PasteDispatchResult] | None = None,
         verify_insertion: Callable[[TargetSnapshot, str], bool] | None = None,
+        inspect_foreground: Callable[[], TargetSnapshot] | None = None,
+        recent_targets: Callable[[], "tuple[TargetSnapshot, ...]"] | None = None,
     ):
         self.clipboard = clipboard
         self.inspect_target = inspect_target
+        self.inspect_foreground = inspect_foreground
+        self.recent_targets = recent_targets
         self.dispatch_paste = dispatch_paste
         self.dispatch_checked_paste = dispatch_checked_paste
         self.verify_insertion = verify_insertion
         self.ledger_dir = Path(ledger_dir)
+
+    def _current_target(self) -> TargetSnapshot:
+        """Read the focused element; never mistake a slow reading for a focus change.
+
+        UI Automation answers within its deadline in light apps, but a long
+        Chromium/Electron page under full CPU (final recognition is running)
+        can miss it. A missed reading is "unknown", not "focus moved": fall
+        back to the window-level snapshot, which needs no UIA provider and
+        still proves the same window, process and keyboard focus.
+        """
+        target = self.inspect_target()
+        if (target.known and target.window_handle) or self.inspect_foreground is None:
+            return target
+        try:
+            fallback = self.inspect_foreground()
+        except Exception:
+            return target
+        if fallback.known and fallback.window_handle:
+            logger.info("delivery target fallback: focused element unread, using window snapshot")
+            return self._carry_recent_refusal(fallback)
+        return target
+
+    def _carry_recent_refusal(self, fallback: TargetSnapshot) -> TargetSnapshot:
+        """Keep UIA-only refusals (password box, IME composition, own window).
+
+        The window snapshot cannot see them, so reuse the latest UIA reading of
+        the same window and focused child window taken while recording.
+        """
+        try:
+            recent = tuple(self.recent_targets()) if self.recent_targets is not None else ()
+        except Exception:
+            recent = ()
+        for snapshot in reversed(recent):
+            if snapshot.provider != "uia" or not snapshot.known:
+                continue
+            if (snapshot.window_handle, snapshot.process_id) != (
+                fallback.window_handle, fallback.process_id
+            ):
+                continue
+            if (snapshot.focus_window_handle and fallback.focus_window_handle
+                    and snapshot.focus_window_handle != fallback.focus_window_handle):
+                continue
+            if snapshot.ime_composing is True:
+                return replace(fallback, ime_composing=True)
+            if snapshot.rejection_reason in _FALLBACK_CARRIED_REASONS:
+                return replace(fallback, rejection_reason=snapshot.rejection_reason)
+            return fallback
+        return fallback
 
     def deliver(
         self,
@@ -475,7 +528,7 @@ class DeliveryCoordinator:
                 text_sha256=digest,
                 target_evidence=EditableEvidence.NONE.value,
             )
-        expected_target = stop_target or self.inspect_target()
+        expected_target = stop_target or self._current_target()
         clipboard_result = self.clipboard.write_verified(prepared)
         if not clipboard_result.verified:
             return DeliveryResult(
@@ -489,7 +542,7 @@ class DeliveryCoordinator:
                 target_evidence=EditableEvidence.NONE.value,
             )
 
-        current_target = self.inspect_target()
+        current_target = self._current_target()
         paste_dispatched = False
         landed_confirmed = False
         clipboard_current = not allow_paste or self.clipboard.still_contains(prepared)
