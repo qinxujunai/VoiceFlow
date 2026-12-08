@@ -27,14 +27,25 @@ PAGE = """<!doctype html><meta charset="utf-8"><title>VF-READY</title>
 <script>
 const kind = location.hash.slice(1);
 let box;
-if (kind === "rich") {
+if (kind === "heavy") {
+  // Like a long AI chat page: tens of thousands of nodes above the input box.
+  const log = document.createElement("div");
+  for (let i = 0; i < 4000; i++) {
+    const item = document.createElement("article");
+    item.innerHTML = "<h3>Message " + i + "</h3><p>" + "lorem ipsum dolor sit amet ".repeat(8) +
+      "</p><ul><li><a href='#'>copy</a></li><li><button>retry</button></li></ul>";
+    log.appendChild(item);
+  }
+  document.body.appendChild(log);
+}
+if (kind === "rich" || kind === "heavy") {
   box = document.createElement("div");
   box.contentEditable = "true";
   box.setAttribute("role", "textbox");
 } else {
   box = document.createElement("textarea");
 }
-box.style.cssText = "width:100vw;height:100vh;font-size:20px;border:0";
+box.style.cssText = kind === "heavy" ? "position:fixed;inset:0;background:#fff;font-size:20px" : "width:100vw;height:100vh;font-size:20px;border:0";
 document.body.appendChild(box);
 const read = () => box.value !== undefined ? box.value : box.innerText;
 const sync = () => { document.title = "VF:" + read().trim(); };
@@ -117,7 +128,13 @@ def browser_executable(name: str) -> str:
     return next((path for path in candidates if os.path.exists(path)), "")
 
 
-def run_case(handler, name, launch, readback, settle=0.4):
+def _burn(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        pass
+
+
+def run_case(handler, name, launch, readback, settle=0.4, load=False):
     text = f"VoiceFlow 上屏测试 {uuid.uuid4().hex[:6]}"
     process, hwnd = launch()
     record = {"case": name, "text": text}
@@ -130,8 +147,15 @@ def run_case(handler, name, launch, readback, settle=0.4):
     record["start_inspect_s"] = round(time.monotonic() - started, 3)
     record["start_provider"] = start_target.provider
     record["start_known"] = start_target.known
+    record["start_integrity"] = start_target.integrity_compatible
+    record["start_ime"] = start_target.ime_composing
     time.sleep(0.6)  # speaking
     stop_target = handler.capture_stop_target()
+    pool = None
+    if load:  # recognition keeps every core busy while delivery starts
+        import multiprocessing
+        pool = multiprocessing.Pool(os.cpu_count() or 4)
+        pool.map_async(_burn, [3.0] * (os.cpu_count() or 4))
     time.sleep(settle)  # final recognition
     started = time.monotonic()
     result = handler.deliver(
@@ -141,6 +165,8 @@ def run_case(handler, name, launch, readback, settle=0.4):
         stop_target=stop_target,
     )
     record["deliver_s"] = round(time.monotonic() - started, 3)
+    if pool is not None:
+        pool.terminate()
     record["reason"] = result.reason
     record["paste_dispatched"] = result.paste_dispatched
     time.sleep(1.0)
@@ -183,16 +209,18 @@ def main() -> int:
         title = window_title(hwnd)
         return title[3:].split(" - ")[0] if title.startswith("VF:") else ""
 
-    cases = [("notepad", notepad, notepad_text)]
+    cases = [("notepad", notepad, notepad_text, False)]
     for kind in ("edge", "chrome"):
-        for variant in ("textarea", "rich"):
-            cases.append((f"{kind}-{variant}", browser(kind, variant), title_readback))
+        for variant in ("textarea", "rich", "heavy"):
+            cases.append((f"{kind}-{variant}", browser(kind, variant), title_readback, False))
+        cases.append((f"{kind}-heavy-busy", browser(kind, "heavy"), title_readback, True))
+    cases.append(("notepad-busy", notepad, notepad_text, True))
 
     records = []
-    for name, launch, readback in cases:
+    for name, launch, readback, load in cases:
         process = None
         try:
-            record, process = run_case(handler, name, launch, readback)
+            record, process = run_case(handler, name, launch, readback, load=load)
         except Exception as error:  # keep measuring the other targets
             record = {"case": name, "status": f"error: {error!r}"}
         print(json.dumps(record, ensure_ascii=False), flush=True)
