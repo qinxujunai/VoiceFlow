@@ -64,7 +64,7 @@ def window_title(hwnd: int) -> str:
     return buffer.value
 
 
-def find_window(predicate, timeout=20.0) -> int:
+def find_window(predicate, timeout=45.0) -> int:
     found = []
     proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
