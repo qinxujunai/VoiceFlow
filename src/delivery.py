@@ -442,13 +442,36 @@ class DeliveryCoordinator:
         ledger_dir: str | Path,
         dispatch_checked_paste: Callable[[TargetSnapshot, str], PasteDispatchResult] | None = None,
         verify_insertion: Callable[[TargetSnapshot, str], bool] | None = None,
+        inspect_foreground: Callable[[], TargetSnapshot] | None = None,
     ):
         self.clipboard = clipboard
         self.inspect_target = inspect_target
+        self.inspect_foreground = inspect_foreground
         self.dispatch_paste = dispatch_paste
         self.dispatch_checked_paste = dispatch_checked_paste
         self.verify_insertion = verify_insertion
         self.ledger_dir = Path(ledger_dir)
+
+    def _current_target(self) -> TargetSnapshot:
+        """Read the focused element; never mistake a slow reading for a focus change.
+
+        UI Automation answers within its deadline in light apps, but a long
+        Chromium/Electron page under full CPU (final recognition is running)
+        can miss it. A missed reading is "unknown", not "focus moved": fall
+        back to the window-level snapshot, which needs no UIA provider and
+        still proves the same window, process and keyboard focus.
+        """
+        target = self.inspect_target()
+        if (target.known and target.window_handle) or self.inspect_foreground is None:
+            return target
+        try:
+            fallback = self.inspect_foreground()
+        except Exception:
+            return target
+        if fallback.known and fallback.window_handle:
+            logger.info("delivery target fallback: focused element unread, using window snapshot")
+            return fallback
+        return target
 
     def deliver(
         self,
@@ -475,7 +498,7 @@ class DeliveryCoordinator:
                 text_sha256=digest,
                 target_evidence=EditableEvidence.NONE.value,
             )
-        expected_target = stop_target or self.inspect_target()
+        expected_target = stop_target or self._current_target()
         clipboard_result = self.clipboard.write_verified(prepared)
         if not clipboard_result.verified:
             return DeliveryResult(
@@ -489,7 +512,7 @@ class DeliveryCoordinator:
                 target_evidence=EditableEvidence.NONE.value,
             )
 
-        current_target = self.inspect_target()
+        current_target = self._current_target()
         paste_dispatched = False
         landed_confirmed = False
         clipboard_current = not allow_paste or self.clipboard.still_contains(prepared)

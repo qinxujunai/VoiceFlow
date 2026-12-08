@@ -69,6 +69,7 @@ class OutputHandler:
             ledger_dir=self.base_dir / "delivery-pending",
             dispatch_checked_paste=self._dispatch_checked_paste,
             verify_insertion=self._verify_insertion,
+            inspect_foreground=inspect_foreground_target,
         )
 
     def capture_target(self, *, wait: bool = True) -> TargetSnapshot:

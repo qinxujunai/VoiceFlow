@@ -124,3 +124,64 @@ def test_same_window_editor_changes_do_not_receive_stale_dictation(changed):
                           document_length=10)
     assert not replace(stop, **changed).same_input_context(stop)
     assert replace(stop).same_input_context(stop)
+
+
+def _slow_reading_coordinator(tmp_path, foreground):
+    from delivery import DeliveryCoordinator, TargetSnapshot, VerifiedClipboard
+
+    state = {"text": "", "pastes": 0}
+
+    def copy(text):
+        state["text"] = text
+
+    def dispatch():
+        state["pastes"] += 1
+        return True
+
+    unread = TargetSnapshot(None, None, "", False, False, False)  # UIA missed its deadline
+    coordinator = DeliveryCoordinator(
+        clipboard=VerifiedClipboard(copy=copy, paste=lambda: state["text"],
+                                    retry_delays=(0.0,)),
+        inspect_target=lambda: unread, dispatch_paste=dispatch,
+        ledger_dir=tmp_path / "pending",
+        inspect_foreground=foreground,
+    )
+    return coordinator, state
+
+
+def test_slow_focus_reading_in_same_window_still_pastes(tmp_path):
+    """Long browser page + busy CPU: a missed UIA deadline is not a focus change."""
+    from delivery import TargetSnapshot
+
+    window = TargetSnapshot(101, 202, "", False, True, True, provider="win32",
+                            focus_window_handle=303)
+    coordinator, state = _slow_reading_coordinator(tmp_path, lambda: window)
+    result = coordinator.deliver("长页面也要上屏", start_target=None, stop_target=window,
+                                 session_id="slow-reading")
+    assert state["pastes"] == 1
+    assert result.paste_dispatched
+
+
+def test_slow_focus_reading_after_window_switch_never_pastes(tmp_path):
+    from delivery import TargetSnapshot
+
+    stop = TargetSnapshot(101, 202, "", False, True, True, provider="win32",
+                          focus_window_handle=303)
+    moved = TargetSnapshot(404, 505, "", False, True, True, provider="win32",
+                           focus_window_handle=606)
+    coordinator, state = _slow_reading_coordinator(tmp_path, lambda: moved)
+    result = coordinator.deliver("别贴错窗口", start_target=None, stop_target=stop,
+                                 session_id="slow-reading-moved")
+    assert state["pastes"] == 0
+    assert result.reason == "target_changed"
+
+
+def test_slow_focus_reading_keeps_fail_closed_without_window_snapshot(tmp_path):
+    from delivery import TargetSnapshot
+
+    stop = TargetSnapshot(101, 202, "", False, True, True, provider="win32")
+    coordinator, state = _slow_reading_coordinator(tmp_path, None)
+    result = coordinator.deliver("没有窗口快照", start_target=None, stop_target=stop,
+                                 session_id="slow-reading-none")
+    assert state["pastes"] == 0
+    assert result.reason == "target_changed"
