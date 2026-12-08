@@ -1,0 +1,44 @@
+name: Paste probe
+
+# Real Windows desktop check: does dictated text land in Notepad, Edge and
+# Chrome input boxes (plain textarea and rich contenteditable)? Runs the app's
+# own delivery path and reads the text back from each target.
+
+env:
+  PYTHONUTF8: "1"
+
+on:
+  push:
+    branches: ["fix/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install delivery dependencies
+        run: |
+          $pins = Select-String -Path requirements.lock -Pattern '^(pyperclip|uiautomation|comtypes|PyYAML|pyautogui|pymsgbox|pyscreeze|pytweening|mouseinfo|pygetwindow|pyrect|pyperclip|pillow)==' | ForEach-Object { $_.Line }
+          python -m pip install $pins
+      - name: Probe paste delivery
+        env:
+          PROBE_OUTPUT: probe-result.json
+        run: python scripts/paste_probe.py
+      - name: Keep result
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: paste-probe
+          path: probe-result.json
+          if-no-files-found: ignore
