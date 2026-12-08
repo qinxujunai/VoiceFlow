@@ -34,6 +34,7 @@ _SYSTEM_SURFACE_CLASSES = {
 _BLOCKED_TARGET_REASONS = {
     "password", "secure_desktop", "own_process", "disabled", "read_only", "ime_composition",
 }
+_FALLBACK_CARRIED_REASONS = {"password", "own_process", "ime_composition"}
 
 
 class EditableEvidence(str, Enum):
@@ -443,10 +444,12 @@ class DeliveryCoordinator:
         dispatch_checked_paste: Callable[[TargetSnapshot, str], PasteDispatchResult] | None = None,
         verify_insertion: Callable[[TargetSnapshot, str], bool] | None = None,
         inspect_foreground: Callable[[], TargetSnapshot] | None = None,
+        recent_targets: Callable[[], "tuple[TargetSnapshot, ...]"] | None = None,
     ):
         self.clipboard = clipboard
         self.inspect_target = inspect_target
         self.inspect_foreground = inspect_foreground
+        self.recent_targets = recent_targets
         self.dispatch_paste = dispatch_paste
         self.dispatch_checked_paste = dispatch_checked_paste
         self.verify_insertion = verify_insertion
@@ -470,8 +473,35 @@ class DeliveryCoordinator:
             return target
         if fallback.known and fallback.window_handle:
             logger.info("delivery target fallback: focused element unread, using window snapshot")
-            return fallback
+            return self._carry_recent_refusal(fallback)
         return target
+
+    def _carry_recent_refusal(self, fallback: TargetSnapshot) -> TargetSnapshot:
+        """Keep UIA-only refusals (password box, IME composition, own window).
+
+        The window snapshot cannot see them, so reuse the latest UIA reading of
+        the same window and focused child window taken while recording.
+        """
+        try:
+            recent = tuple(self.recent_targets()) if self.recent_targets is not None else ()
+        except Exception:
+            recent = ()
+        for snapshot in reversed(recent):
+            if snapshot.provider != "uia" or not snapshot.known:
+                continue
+            if (snapshot.window_handle, snapshot.process_id) != (
+                fallback.window_handle, fallback.process_id
+            ):
+                continue
+            if (snapshot.focus_window_handle and fallback.focus_window_handle
+                    and snapshot.focus_window_handle != fallback.focus_window_handle):
+                continue
+            if snapshot.ime_composing is True:
+                return replace(fallback, ime_composing=True)
+            if snapshot.rejection_reason in _FALLBACK_CARRIED_REASONS:
+                return replace(fallback, rejection_reason=snapshot.rejection_reason)
+            return fallback
+        return fallback
 
     def deliver(
         self,

@@ -70,7 +70,14 @@ class OutputHandler:
             dispatch_checked_paste=self._dispatch_checked_paste,
             verify_insertion=self._verify_insertion,
             inspect_foreground=inspect_foreground_target,
+            recent_targets=self._recent_targets,
         )
+
+    def _recent_targets(self) -> tuple[TargetSnapshot, ...]:
+        trace = getattr(self._focus_monitor, "trace", None)
+        if trace is None:
+            return ()
+        return tuple(observation.snapshot for observation in trace())
 
     def capture_target(self, *, wait: bool = True) -> TargetSnapshot:
         if wait:

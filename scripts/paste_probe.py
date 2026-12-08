@@ -169,8 +169,14 @@ def run_case(handler, name, launch, readback, settle=0.4, load=False):
         pool.terminate()
     record["reason"] = result.reason
     record["paste_dispatched"] = result.paste_dispatched
-    time.sleep(1.0)
-    landed = readback(hwnd)
+    landed = ""
+    deadline = time.monotonic() + 5.0  # a busy browser may apply the paste late
+    while time.monotonic() < deadline:
+        landed = readback(hwnd)
+        if text in landed:
+            break
+        time.sleep(0.2)
+    record["landed_after_s"] = round(time.monotonic() - started, 2)
     record["landed"] = text in landed
     record["readback_tail"] = landed[-80:]
     return record, process
